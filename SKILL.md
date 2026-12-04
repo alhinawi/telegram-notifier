@@ -17,11 +17,15 @@ The AI Agent MUST invoke this notification tool automatically in the following s
 
 ## Setup & Initialization
 
-Upon adding this skill or before triggering it for the first time, check if `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID` are configured. If not configured, the AI Agent must execute the setup wizard immediately:
+Before triggering this skill for the first time, check whether `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID` are set (environment variables, or a `.env` next to this skill).
+
+If they are missing, do **not** run the setup wizard yourself: it is interactive and needs a real terminal. Ask the user to run it:
 
 ```bash
-node scripts/setup.js
+cd <folder this skill was installed into> && npm run setup
 ```
+
+Once the two values are set, notify normally. To preview a notification without sending it, add `--dry-run`.
 
 ## Two-Way Interactive Bridge (Daemon)
 
