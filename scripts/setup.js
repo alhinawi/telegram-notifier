@@ -7,11 +7,11 @@
 
 const fs = require("fs");
 const path = require("path");
-const https = require("https");
 const readline = require("readline");
 const os = require("os");
 const serviceManager = require("./service-manager");
 const i18n = require("./i18n");
+const { escapeHtml, TelegramClient } = require("./telegram-api");
 
 const rl = readline.createInterface({
 	input: process.stdin,
@@ -78,6 +78,12 @@ function saveEnv(envConfig, targetFile) {
 		"",
 	];
 	fs.writeFileSync(targetFile, lines.join("\n"), "utf8");
+	// The file holds a bot token: keep it readable by the owner only.
+	try {
+		fs.chmodSync(targetFile, 0o600);
+	} catch {
+		// Not supported on every filesystem (e.g. some Windows mounts)
+	}
 	console.log(`Saved configuration to: ${targetFile}`);
 }
 
@@ -88,47 +94,37 @@ async function detectChatId(botToken) {
 	);
 	console.log("Waiting for your message...\n");
 
+	const client = new TelegramClient(botToken);
+	let lastError = null;
+
 	for (let attempt = 1; attempt <= 15; attempt++) {
 		try {
-			const result = await new Promise((resolve, reject) => {
-				https
-					.get(`https://api.telegram.org/bot${botToken}/getUpdates`, (res) => {
-						let data = "";
-						res.on("data", (c) => (data += c));
-						res.on("end", () => {
-							try {
-								const json = JSON.parse(data);
-								if (json.ok && json.result && json.result.length > 0) {
-									const latest = json.result[json.result.length - 1];
-									const msg =
-										latest.message ||
-										latest.channel_post ||
-										latest.callback_query?.message;
-									if (msg && msg.chat && msg.chat.id) {
-										return resolve({
-											chatId: msg.chat.id.toString(),
-											sender: msg.from
-												? `${msg.from.first_name || ""} (@${msg.from.username || "unknown"})`
-												: "User",
-										});
-									}
-								}
-								resolve(null);
-							} catch (e) {
-								reject(e);
-							}
-						});
-					})
-					.on("error", reject);
-			});
-
-			if (result) {
-				console.log(`Message detected from ${result.sender}!`);
-				console.log(`Chat ID: ${result.chatId}`);
-				return result.chatId;
+			const updates = await client.getUpdates(null, 0, 100);
+			if (Array.isArray(updates) && updates.length > 0) {
+				const latest = updates[updates.length - 1];
+				const msg =
+					latest.message ||
+					latest.channel_post ||
+					(latest.callback_query && latest.callback_query.message);
+				if (msg && msg.chat && msg.chat.id) {
+					console.log(
+						`Message detected from ${msg.from ? `${msg.from.first_name || ""} (@${msg.from.username || "unknown"})` : "User"}!`,
+					);
+					console.log(`Chat ID: ${msg.chat.id}`);
+					return msg.chat.id.toString();
+				}
 			}
 		} catch (err) {
-			// retry silently
+			lastError = err;
+			if (/webhook/i.test(err.message || "")) {
+				console.log(
+					"\nThis bot has a webhook set, so Telegram refuses getUpdates.",
+				);
+				console.log(
+					"Remove it in @BotFather (or call deleteWebhook) and try again.",
+				);
+				return null;
+			}
 		}
 
 		process.stdout.write(
@@ -138,61 +134,24 @@ async function detectChatId(botToken) {
 	}
 
 	console.log("\nCould not detect message automatically.");
+	if (lastError) console.log(`   Last error: ${lastError.message}`);
 	return null;
 }
 
-function sendTestNotification(botToken, chatId, lang) {
-	return new Promise((resolve, reject) => {
-		const title = i18n.t("setup.test_title", lang);
-		const message = i18n.t("setup.test_message", lang);
+async function sendTestNotification(botToken, chatId, lang) {
+	const client = new TelegramClient(botToken);
+	const title = i18n.t("setup.test_title", lang);
+	const message = i18n.t("setup.test_message", lang);
 
-		const text = [
-			`*[Telegram Notifier]* \`Installation\``,
-			`*${title}*`,
-			`\n${message}`,
-			`\n_${new Date().toLocaleString()}_`,
-		].join("\n");
+	const text = [
+		`<b>[Telegram Notifier]</b> <code>Installation</code>`,
+		`<b>${escapeHtml(title)}</b>`,
+		`\n${escapeHtml(message)}`,
+		`\n<i>${escapeHtml(new Date().toLocaleString())}</i>`,
+	].join("\n");
 
-		const payload = JSON.stringify({
-			chat_id: chatId,
-			text: text,
-			parse_mode: "Markdown",
-			disable_web_page_preview: true,
-		});
-
-		const req = https.request(
-			{
-				hostname: "api.telegram.org",
-				port: 443,
-				path: `/bot${botToken}/sendMessage`,
-				method: "POST",
-				headers: {
-					"Content-Type": "application/json",
-					"Content-Length": Buffer.byteLength(payload),
-				},
-			},
-			(res) => {
-				let data = "";
-				res.on("data", (c) => (data += c));
-				res.on("end", () => {
-					try {
-						const parsed = JSON.parse(data);
-						if (parsed.ok) {
-							resolve(true);
-						} else {
-							reject(new Error(parsed.description));
-						}
-					} catch (e) {
-						reject(e);
-					}
-				});
-			},
-		);
-
-		req.on("error", reject);
-		req.write(payload);
-		req.end();
-	});
+	await client.sendMessage(chatId, text, { parse_mode: "HTML" });
+	return true;
 }
 
 function copyDir(srcDir, destDir) {
@@ -272,6 +231,26 @@ async function main() {
 
 	const existingEnv = loadExistingEnv();
 
+	// `npm install` runs this file via postinstall. Never block an install on a
+	// wizard, and never overwrite a working configuration.
+	const isPostinstall = process.argv.includes("--postinstall");
+	if (isPostinstall) {
+		if (existingEnv.TELEGRAM_BOT_TOKEN && existingEnv.TELEGRAM_CHAT_ID) {
+			console.log(
+				"[Telegram Notifier] Already configured. Skipping setup wizard.",
+			);
+			rl.close();
+			return;
+		}
+		if (!process.stdin.isTTY) {
+			console.log(
+				"[Telegram Notifier] Installed. Run `npm run setup` in a terminal to connect your bot.",
+			);
+			rl.close();
+			return;
+		}
+	}
+
 	// If running non-interactively without TTY, skip asking for input
 	if (
 		!process.stdin.isTTY &&
@@ -305,6 +284,12 @@ async function main() {
 		if (!botToken) {
 			console.log("Token cannot be empty. Please enter a valid token.");
 		}
+	}
+
+	if (!/^\d+:[A-Za-z0-9_-]{20,}$/.test(botToken)) {
+		console.log(
+			"  Note: that does not look like a BotFather token (expected 123456789:AA...). Continuing anyway.",
+		);
 	}
 
 	// 2. Chat ID
@@ -420,13 +405,30 @@ async function main() {
 		console.error(`Failed to send test message: ${err.message}`);
 	}
 
-	// 7. Auto-start Background Service Setup
+	// 7. Background daemon service (explicit, not silent)
 	console.log("\n--------------------------------------------------------");
 	console.log("Background Daemon Service (Two-Way Interactive Bridge):");
 	console.log(
-		"Installing and auto-starting OS background service automatically...",
+		"Keeps a process running so you can send commands from Telegram, and",
 	);
-	serviceManager.installService();
+	console.log("registers it to start automatically when you log in.");
+
+	const skipService = process.argv.includes("--no-service");
+	let wantsService = !skipService;
+	if (!skipService && !process.argv.includes("--yes")) {
+		const answer = await ask(
+			"Install and start the background service? [Y/n]: ",
+		);
+		wantsService = !["n", "no"].includes(answer.trim().toLowerCase());
+	}
+
+	if (wantsService) {
+		serviceManager.installService();
+	} else {
+		console.log("Skipped the background service.");
+		console.log("  Start it later with: npm run service:install");
+		console.log("  Or run it in the foreground: npm run daemon");
+	}
 
 	console.log("\n========================================================");
 	console.log(
