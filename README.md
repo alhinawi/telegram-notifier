@@ -37,28 +37,49 @@ sequenceDiagram
 
 ---
 
+## Requirements
+
+- **Node.js 18+**
+- A Telegram bot token from [@BotFather](https://t.me/BotFather) (free, takes a minute)
+- One message to your new bot, so Telegram lets it reply to you
+
 ## Quick Start
 
-Install and set up the skill across all your coding agents (Cursor, Claude Code,
-Antigravity, Windsurf) in one command:
+Install the skill for your coding agents (Claude Code, Cursor, Antigravity, Windsurf):
 
 ```bash
 npx skills add alhinawi/telegram-notifier
 ```
 
-The interactive setup wizard will run automatically to:
+Then run the setup wizard from the folder the skill was installed into:
 
-1. Connect your Telegram Bot Token and auto-detect your Chat ID.
-2. Configure workspace folders for scanning recent projects (`WORKSPACE_DIRS`).
-3. Set your preferred agent CLI tool (`claude`, `aider`, ...).
-4. Auto-install and start the background daemon service (`launchd` on macOS, `systemd` on Linux, Startup on Windows).
+```bash
+cd .claude/skills/telegram-notifier   # or wherever the CLI copied it
+npm run setup
+```
+
+The wizard walks you through:
+
+1. Your bot token, then auto-detecting your chat ID (send your bot any message when it asks).
+2. Workspace folders to scan for recent projects (`WORKSPACE_DIRS`).
+3. Your preferred agent CLI (`claude`, `gemini`, `aider`, ...).
+4. Optionally installing the background daemon (`launchd` on macOS, `systemd` on Linux, Startup on Windows).
+
+Prefer to do it by hand? Copy `.env.example` to `.env`, fill in the token, then run
+`npm run detect-chat-id` to fill in the chat ID.
+
+To check it works without sending anything:
+
+```bash
+node scripts/notify.js --dry-run --type=task_finished --message="hello"
+```
 
 ---
 
 ## How to Update
 
 ```bash
-npx skills update alhinawi/telegram-notifier
+npx skills update
 ```
 
 ---
@@ -83,13 +104,16 @@ With the interactive daemon running, your Telegram Bot becomes a full two-way co
 
 ### Interactive Approval Buttons
 
-When a coding agent requests human feedback or approval, it sends interactive buttons
-directly to your Telegram chat:
+`--type=approval_required` sends the message with two inline buttons:
 
-- **Approve / موافق**
-- **Reject / رفض**
+- **Approve / موافقة وتأكيد**
+- **Reject / إلغاء ورفض**
 
-Tapping the button immediately sends your decision back to the running process.
+The listener daemon answers the tap and posts the decision back into the chat, so the
+answer lands where both you and your agent can see it. One honest caveat: the decision
+is a chat message, not a signal injected into the running process. If a task has to
+branch on your answer, have it read the chat (or ask you in the foreground) rather than
+blocking on the button.
 
 ---
 
@@ -208,11 +232,42 @@ For iPhone (iOS) users, [TeamViewer](https://www.teamviewer.com/) provides a smo
 
 ---
 
-## Security Notice
+## Security
 
-- **Strict Authorization**: The listener daemon checks every incoming message's Chat ID against `TELEGRAM_CHAT_ID`. Only you can trigger commands.
-- **Never commit `.env` to Git repositories.** `.gitignore` is pre-configured to protect your secrets.
-- Always keep your `TELEGRAM_BOT_TOKEN` private. If leaked, revoke it via `@BotFather` using `/revoke`.
+- **One chat only.** The daemon compares every incoming message's chat ID against
+  `TELEGRAM_CHAT_ID`, ignores everything else, and replies "Unauthorized" to the sender.
+- **No shell.** A prompt from Telegram is passed to your agent CLI as a single argument,
+  never through a shell, so backticks, `$(...)` and quotes stay text.
+- **Token stays local.** It lives in `.env`, written with owner-only permissions (`0600`)
+  by the setup wizard, and it is only ever sent to `api.telegram.org`.
+- **You own the daemon.** It is an ordinary user-level service: `npm run service:status`
+  shows it, `npm run service:uninstall` removes it.
+- **Never commit `.env`.** `.gitignore` already covers it.
+- A bot token controls a bot, not your computer: anyone holding it can send messages as
+  the bot. If it leaks, revoke it in @BotFather with `/revoke`.
+
+---
+
+## Troubleshooting
+
+| Symptom | Fix |
+| --- | --- |
+| `Unauthorized` when sending | Token is wrong or revoked. Copy it again from @BotFather. |
+| `chat not found` | You never messaged the bot, or `TELEGRAM_CHAT_ID` is wrong. Open the bot, press Start, then `npm run detect-chat-id`. |
+| `Conflict: can't use getUpdates while webhook is active` | This bot has a webhook set. Delete it in @BotFather, then try again. |
+| Daemon exits saying the token must be set | The service runs from a different folder than your `.env`. Check `npm run service:status` and the log in `~/.telegram-notifier/logs/`. |
+| Messages get no reply | `npm run service:status`, then read `~/.telegram-notifier/logs/daemon.err.log`. |
+
+---
+
+## Testing
+
+No credentials needed: the suite runs the notifier and the daemon against a local mock
+of the Telegram Bot API.
+
+```bash
+npm test
+```
 
 ---
 
