@@ -22,7 +22,7 @@
 		"service:uninstall": "node scripts/service-manager.js uninstall",
 		"service:status": "node scripts/service-manager.js status",
 		"service:restart": "node scripts/service-manager.js restart",
-		"test": "node --test tests/",
+		"test": "node --test tests/*.test.js",
 		"format": "npx prettier . --write"
 	},
 	"keywords": [
