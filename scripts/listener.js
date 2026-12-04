@@ -11,7 +11,7 @@ const fs = require("fs");
 const path = require("path");
 const os = require("os");
 const { spawn } = require("child_process");
-const { loadEnv, TelegramClient } = require("./telegram-api");
+const { escapeMarkdown, loadEnv, TelegramClient } = require("./telegram-api");
 const {
 	discoverProjects,
 	formatProjectsMessage,
@@ -125,8 +125,10 @@ function getActiveWorkspace(state) {
 /**
  * Clean & truncate output text for Telegram message limits (max 4096 chars)
  */
-function formatTelegramOutput(text, maxLength = 3500) {
-	if (!text) return "_لا توجد مخرجات_";
+function formatTelegramOutput(text, maxLength = 3500, lang = "en") {
+	if (!text) {
+		return `_${escapeMarkdown(i18n.t("daemon.no_output", lang))}_`;
+	}
 	// Strip ANSI color codes
 	const clean = text
 		.replace(
@@ -134,17 +136,83 @@ function formatTelegramOutput(text, maxLength = 3500) {
 			"",
 		)
 		.trim();
-	if (clean.length <= maxLength) {
-		return "```\n" + clean + "\n```";
+
+	// A stray ``` in the output would close the code block early and break the
+	// rest of the message.
+	const safe = clean.replace(/```/g, "'''");
+
+	if (safe.length <= maxLength) {
+		return "```\n" + safe + "\n```";
 	}
 	const half = Math.floor(maxLength / 2) - 50;
+	const note = i18n.t("daemon.output_truncated", lang);
 	return (
 		"```\n" +
-		clean.slice(0, half) +
-		"\n... [تم اختصار المخرجات الطويلة] ...\n" +
-		clean.slice(clean.length - half) +
+		safe.slice(0, half) +
+		`\n... ${note} ...\n` +
+		safe.slice(safe.length - half) +
 		"\n```"
 	);
+}
+
+/**
+ * Build the argv for the configured agent CLI.
+ * The prompt is passed as a real argument (never through a shell) so backticks,
+ * $(...) and quotes inside a Telegram message stay text and are not executed.
+ */
+function buildAgentCommand(agentCli, promptText) {
+	const tokens = String(agentCli || "")
+		.trim()
+		.split(/\s+/)
+		.filter(Boolean);
+	const cmd = tokens[0] || "gemini";
+	const leading = tokens.slice(1);
+
+	let args;
+	if (leading.length > 0) {
+		// e.g. "npx agent-cli --yes"
+		args = [...leading, promptText];
+	} else if (["gemini", "claude", "agy"].includes(cmd)) {
+		// Gemini CLI, Claude Code and Antigravity CLI (agy) take <agent> -p "prompt"
+		args = ["-p", promptText];
+	} else if (cmd === "aider") {
+		args = ["--message", promptText];
+	} else {
+		args = [promptText];
+	}
+
+	if (process.platform === "win32") {
+		// cmd.exe resolves .cmd shims such as claude.cmd, but it re-parses the
+		// command line, so every argument has to be quoted for it.
+		return {
+			cmd,
+			args: args.map((a) => `"${String(a).replace(/"/g, '""')}"`),
+			shell: true,
+			detached: false,
+		};
+	}
+
+	return { cmd, args, shell: false, detached: true };
+}
+
+/**
+ * Kill the agent and anything it started (npm, test runners, ...).
+ */
+function killTree(child, signal) {
+	if (!child || !child.pid) return;
+	try {
+		if (process.platform !== "win32") {
+			process.kill(-child.pid, signal);
+			return;
+		}
+	} catch {
+		// Fall through to a direct kill
+	}
+	try {
+		child.kill(signal);
+	} catch {
+		// Process already gone
+	}
 }
 
 function formatFileSize(bytes) {
@@ -196,7 +264,9 @@ async function main() {
 	const botToken = env.TELEGRAM_BOT_TOKEN;
 	const authorizedChatId = String(env.TELEGRAM_CHAT_ID || "").trim();
 	const agentCli = env.AI_AGENT_CLI || "gemini";
-	const taskTimeoutSec = parseInt(env.TASK_TIMEOUT || "600", 10);
+	const parsedTimeout = parseInt(env.TASK_TIMEOUT || "600", 10);
+	const taskTimeoutSec =
+		Number.isFinite(parsedTimeout) && parsedTimeout > 0 ? parsedTimeout : 600;
 	const lang = (
 		env.LISTENER_LANGUAGE ||
 		env.NOTIFICATION_LANGUAGE ||
@@ -602,6 +672,17 @@ async function handleMessage(
 	}
 
 	// Handle Regular Prompt Execution
+	if (cmd.startsWith("/")) {
+		// An unknown command should not be forwarded to the agent as a prompt.
+		await client.sendMessage(
+			chatId,
+			i18n.t("daemon.unknown_command", lang, {
+				command: escapeMarkdown(rawCmd || ""),
+			}),
+		);
+		return;
+	}
+
 	if (runningProcess) {
 		await client.sendMessage(
 			chatId,
@@ -634,6 +715,16 @@ async function handleCallbackQuery(
 	const chatId = String(callbackQuery.message.chat.id);
 	const data = callbackQuery.data || "";
 	const queryId = callbackQuery.id;
+
+	// Old messages and inline-mode callbacks can arrive without a chat.
+	if (!callbackQuery.message || !callbackQuery.message.chat) {
+		try {
+			await client.answerCallbackQuery(queryId);
+		} catch {
+			// Nothing else to do
+		}
+		return;
+	}
 
 	if (chatId !== authorizedChatId) return;
 
@@ -774,24 +865,10 @@ async function executePrompt(
 	let stdoutData = "";
 	let stderrData = "";
 
-	// Prepare command arguments based on CLI agent type
-	let cmd = agentCli;
-	let args = [];
-
-	if (agentCli.includes(" ")) {
-		// If user provided a command with arguments e.g. "gemini run" or "npx agent"
-		const tokens = agentCli.split(" ");
-		cmd = tokens[0];
-		args = tokens.slice(1);
-		args.push(promptText);
-	} else if (["gemini", "claude", "agy"].includes(agentCli)) {
-		// Gemini CLI, Claude Code, and Antigravity CLI (agy) format: <agent> -p "prompt"
-		args = ["-p", promptText];
-	} else if (agentCli === "aider") {
-		args = ["--message", promptText];
-	} else {
-		args = [promptText];
-	}
+	const { cmd, args, shell, detached } = buildAgentCommand(
+		agentCli,
+		promptText,
+	);
 
 	// Ensure PATH contains user and package manager binary paths (~/.local/bin, /opt/homebrew/bin, etc.)
 	const homeDir = os.homedir();
@@ -813,10 +890,17 @@ async function executePrompt(
 
 	console.log(`[Executing] ${cmd} in ${workspacePath}`);
 
+	const startedAt = Date.now();
+	let timeoutTimer = null;
+	let killTimer = null;
+
 	try {
 		runningProcess = spawn(cmd, args, {
 			cwd: workspacePath,
-			shell: true,
+			shell,
+			detached,
+			// stdin is closed so the CLI agent never sits waiting for input
+			stdio: ["ignore", "pipe", "pipe"],
 			env: {
 				...process.env,
 				PATH: enrichedPath,
@@ -824,11 +908,16 @@ async function executePrompt(
 			},
 		});
 
-		let timeoutTimer = setTimeout(() => {
-			if (runningProcess) {
-				console.warn(`[Timeout] Task exceeded ${timeoutSec}s, terminating.`);
-				runningProcess.kill("SIGTERM");
-			}
+		timeoutTimer = setTimeout(() => {
+			if (!runningProcess) return;
+			console.warn(`[Timeout] Task exceeded ${timeoutSec}s, terminating.`);
+			killTree(runningProcess, "SIGTERM");
+			killTimer = setTimeout(() => {
+				if (runningProcess) {
+					console.warn("[Timeout] Agent ignored SIGTERM, sending SIGKILL.");
+					killTree(runningProcess, "SIGKILL");
+				}
+			}, 5000);
 		}, timeoutSec * 1000);
 
 		runningProcess.stdout.on("data", (d) => {
@@ -841,9 +930,8 @@ async function executePrompt(
 
 		runningProcess.on("close", async (code) => {
 			clearTimeout(timeoutTimer);
-			const durationSec = Math.round(
-				(Date.now() - runningTaskInfo.startTime) / 1000,
-			);
+			clearTimeout(killTimer);
+			const durationSec = Math.round((Date.now() - startedAt) / 1000);
 			runningProcess = null;
 			runningTaskInfo = null;
 
@@ -856,9 +944,9 @@ async function executePrompt(
 				(stderrData && stderrData.includes("command not found"))
 			) {
 				const notFoundHelp = i18n.t("daemon.command_not_found_help", lang, {
-					cmd: cmd,
+					cmd: escapeMarkdown(cmd),
 				});
-				const resultMsg = `*${cmd}: command not found*\n\`${projectName}\`\n\n${notFoundHelp}`;
+				const resultMsg = `*${escapeMarkdown(cmd)}: command not found*\n\`${escapeMarkdown(projectName)}\`\n\n${notFoundHelp}`;
 				await client.sendMessage(chatId, resultMsg);
 				return;
 			}
@@ -867,8 +955,12 @@ async function executePrompt(
 				const successTitle = i18n.t("daemon.task_finished_success", lang, {
 					duration: durationSec,
 				});
-				const formattedOutput = formatTelegramOutput(stdoutData || stderrData);
-				const resultMsg = `${successTitle}\n\`${projectName}\`\n\n${formattedOutput}`;
+				const formattedOutput = formatTelegramOutput(
+					stdoutData || stderrData,
+					3500,
+					lang,
+				);
+				const resultMsg = `${successTitle}\n\`${escapeMarkdown(projectName)}\`\n\n${formattedOutput}`;
 				await client.sendMessage(chatId, resultMsg);
 			} else {
 				const failTitle = i18n.t("daemon.task_finished_error", lang, {
@@ -879,30 +971,34 @@ async function executePrompt(
 					stderrData ||
 					stdoutData ||
 					"Process terminated or command not found.";
-				const formattedOutput = formatTelegramOutput(errorContent);
-				const resultMsg = `${failTitle}\n\`${projectName}\`\n\n${formattedOutput}`;
+				const formattedOutput = formatTelegramOutput(errorContent, 3500, lang);
+				const resultMsg = `${failTitle}\n\`${escapeMarkdown(projectName)}\`\n\n${formattedOutput}`;
 				await client.sendMessage(chatId, resultMsg);
 			}
 		});
 
 		runningProcess.on("error", async (err) => {
 			clearTimeout(timeoutTimer);
+			clearTimeout(killTimer);
 			runningProcess = null;
 			runningTaskInfo = null;
 
 			console.error(`[Process Error]: ${err.message}`);
 			const errTitle = i18n.t("daemon.spawn_failed_title", lang);
 			const errHelp = i18n.t("daemon.spawn_failed_help", lang, {
-				agent: agentCli,
+				agent: escapeMarkdown(agentCli),
 			});
-			const errMsg = `${errTitle}\n\n${err.message}\n${errHelp}`;
+			const errMsg = `${errTitle}\n\n${escapeMarkdown(err.message)}\n${errHelp}`;
 			await client.sendMessage(chatId, errMsg);
 		});
 	} catch (err) {
 		runningProcess = null;
 		runningTaskInfo = null;
 		console.error(`[Execution Exception]: ${err.message}`);
-		await client.sendMessage(chatId, `Exception: ${err.message}`);
+		await client.sendMessage(
+			chatId,
+			`Exception: ${escapeMarkdown(err.message)}`,
+		);
 	}
 }
 
