@@ -1,6 +1,6 @@
 {
 	"name": "telegram-notifier",
-	"version": "1.1.0",
+	"version": "1.2.0",
 	"description": "Universal Telegram Notifier for AI Agents (Antigravity, Claude Code, Cursor, Windsurf, Gemini CLI, CI/CD, Git Hooks)",
 	"main": "scripts/notify.js",
 	"bin": {
@@ -8,8 +8,11 @@
 		"agent-notify": "scripts/notify.js",
 		"telegram-listener": "scripts/listener.js"
 	},
+	"engines": {
+		"node": ">=18"
+	},
 	"scripts": {
-		"postinstall": "node scripts/setup.js",
+		"postinstall": "node scripts/setup.js --postinstall",
 		"setup": "node scripts/setup.js",
 		"notify": "node scripts/notify.js",
 		"detect-chat-id": "node scripts/auto-detect-chat-id.js",
@@ -19,6 +22,7 @@
 		"service:uninstall": "node scripts/service-manager.js uninstall",
 		"service:status": "node scripts/service-manager.js status",
 		"service:restart": "node scripts/service-manager.js restart",
+		"test": "node --test tests/",
 		"format": "npx prettier . --write"
 	},
 	"keywords": [
