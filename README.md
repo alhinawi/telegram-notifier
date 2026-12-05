@@ -14,6 +14,8 @@ directly from your smartphone.
 [![Telegram](https://img.shields.io/badge/Telegram-Bot%20API-26A5E4?style=for-the-badge&logo=telegram&logoColor=white)](https://core.telegram.org/bots)
 [![License](https://img.shields.io/badge/License-MIT-green.svg?style=for-the-badge)](LICENSE)
 
+[![Listed on Origin Tech](https://img.shields.io/badge/Listed%20on-Origin%20Tech-6C47FF?style=for-the-badge)](https://origintech.live/products/telegram-notifier)
+
 </div>
 
 ```mermaid
@@ -268,6 +270,13 @@ of the Telegram Bot API.
 ```bash
 npm test
 ```
+
+---
+
+## Featured on Origin Tech
+
+Listed in the [Origin Tech](https://origintech.live/products/telegram-notifier) directory of AI
+developer tools: reviewed, live since December 4, 2026.
 
 ---
 
